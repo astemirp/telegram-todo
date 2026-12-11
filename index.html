@@ -523,8 +523,14 @@ async function api(action, data = {}) {
     }
 
     const initData = getTelegramInitData();
-    if (!initData) {
-        throw new Error("Открой приложение через Telegram, нажав кнопку бота.");
+if (!initData) {
+    const tg = window.Telegram;
+    throw new Error(
+        !tg ? "Telegram SDK не загрузился" :
+        !tg.WebApp ? "Telegram WebApp не обнаружен" :
+        "Telegram WebApp обнаружен, но initData пустой. Platform: " + (tg.WebApp.platform || "unknown")
+    );
+}
     }
 
     const response = await fetch(getFunctionUrl(), {

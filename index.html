@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -347,6 +346,7 @@ h1 {
     }
 }
 </style>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 
 <body>
@@ -476,18 +476,22 @@ h1 {
 <script>
 "use strict";
 
-// Ключ хранения задач
-const STORAGE_KEY = "todo_tasks_v1";
+// ВСТАВЬ СЮДА Project URL и Publishable key из Supabase.
+// Не используй Secret key или service_role key в этом файле.
+const SUPABASE_URL = "https://plroqwluglmsvkyiiiwd.supabase.co/rest/v1/";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_rGNBPZigNTxgz17VyJeVSg_f16cXirE";
 
-// Состояние приложения
+const FUNCTION_NAME = "telegram-tasks";
+const STORAGE_KEY = "todo_tasks_v1";
+const MIGRATION_KEY = "todo_cloud_migration_v1";
+
 let tasks = [];
 let editingTaskId = null;
+let isReady = false;
 
-// Элементы интерфейса
 const modalOverlay = document.getElementById("modalOverlay");
 const taskForm = document.getElementById("taskForm");
 const modalTitle = document.getElementById("modalTitle");
-
 const taskColumn = document.getElementById("taskColumn");
 const taskTitle = document.getElementById("taskTitle");
 const taskDate = document.getElementById("taskDate");
@@ -495,10 +499,8 @@ const taskTime = document.getElementById("taskTime");
 const reminderEnabled = document.getElementById("reminderEnabled");
 const reminderSelect = document.getElementById("reminderSelect");
 const taskNotes = document.getElementById("taskNotes");
-
 const columns = ["today", "week", "someday"];
 
-// Названия напоминаний
 const reminderLabels = {
     "5m": "за 5 минут",
     "15m": "за 15 минут",
@@ -506,79 +508,125 @@ const reminderLabels = {
     "1d": "за 1 день"
 };
 
-// Создание уникального ID
-function createId() {
-    if (crypto.randomUUID) {
-        return crypto.randomUUID();
-    }
-
-    return Date.now().toString(36) +
-        Math.random().toString(36).slice(2);
+function getTelegramInitData() {
+    return window.Telegram?.WebApp?.initData || "";
 }
 
-// Загрузка задач
-function loadTasks() {
-    try {
-        const saved = localStorage.getItem(STORAGE_KEY);
-
-        if (!saved) {
-            tasks = [];
-            return;
-        }
-
-        const parsed = JSON.parse(saved);
-
-        if (!Array.isArray(parsed)) {
-            tasks = [];
-            return;
-        }
-
-        tasks = parsed.filter(task =>
-            task &&
-            typeof task.id === "string" &&
-            columns.includes(task.column) &&
-            typeof task.title === "string"
-        );
-    } catch (error) {
-        console.error("Ошибка загрузки задач:", error);
-        tasks = [];
-    }
+function getFunctionUrl() {
+    return `${SUPABASE_URL.replace(/\/$/, "")}/functions/v1/${FUNCTION_NAME}`;
 }
 
-// Сохранение задач
-function saveTasks() {
+async function api(action, data = {}) {
+    if (!SUPABASE_URL.startsWith("https://") ||
+        SUPABASE_PUBLISHABLE_KEY.startsWith("ВСТАВЬ")) {
+        throw new Error("Сначала укажи Project URL и Publishable key в index.html.");
+    }
+
+    const initData = getTelegramInitData();
+    if (!initData) {
+        throw new Error("Открой приложение через Telegram, нажав кнопку бота.");
+    }
+
+    const response = await fetch(getFunctionUrl(), {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "apikey": SUPABASE_PUBLISHABLE_KEY
+        },
+        body: JSON.stringify({ action, initData, ...data })
+    });
+
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        throw new Error(result.error || `Ошибка сервера (${response.status})`);
+    }
+    return result;
+}
+
+function fromDatabase(row) {
+    return {
+        id: row.id,
+        column: row.category || "today",
+        title: row.title || "",
+        date: row.due_date || "",
+        time: row.due_time ? String(row.due_time).slice(0, 5) : "",
+        reminder: row.reminder || "none",
+        notes: row.description || "",
+        done: Boolean(row.is_done),
+        createdAt: row.created_at ? new Date(row.created_at).getTime() : Date.now()
+    };
+}
+
+function toDatabase(task) {
+    return {
+        title: task.title,
+        description: task.notes || "",
+        category: task.column,
+        due_date: task.date || null,
+        due_time: task.time || null,
+        reminder: task.reminder || "none",
+        is_done: Boolean(task.done)
+    };
+}
+
+async function loadTasks() {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
+        const result = await api("list");
+        tasks = (result.tasks || []).map(fromDatabase);
+
+        // Однократный перенос старых задач из localStorage в облако.
+        if (!localStorage.getItem(MIGRATION_KEY)) {
+            const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+            if (tasks.length === 0 && Array.isArray(saved) && saved.length > 0) {
+                for (const oldTask of saved) {
+                    if (!oldTask || typeof oldTask.title !== "string" || !oldTask.title.trim()) continue;
+                    await api("add", toDatabase({
+                        ...oldTask,
+                        column: columns.includes(oldTask.column) ? oldTask.column : "today"
+                    }));
+                }
+                const refreshed = await api("list");
+                tasks = (refreshed.tasks || []).map(fromDatabase);
+            }
+            localStorage.setItem(MIGRATION_KEY, "done");
+        }
+
+        isReady = true;
+        renderTasks();
     } catch (error) {
-        alert("Не удалось сохранить задачи. Проверь настройки браузера.");
         console.error(error);
+        document.querySelector(".subtitle").textContent =
+            "Не удалось подключиться: " + error.message;
+        alert("Не удалось загрузить задачи из облака.\n\n" + error.message);
     }
 }
 
-// Форматирование даты
+async function saveTaskToCloud(task, isNew) {
+    const data = toDatabase(task);
+    if (isNew) {
+        const result = await api("add", data);
+        return fromDatabase(result.task);
+    }
+    const result = await api("update", { id: task.id, ...data });
+    return fromDatabase(result.task);
+}
+
 function formatDate(dateString) {
     if (!dateString) return "";
-
     const parts = dateString.split("-");
-
     if (parts.length !== 3) return "";
-
     return `${parts[2]}.${parts[1]}.${parts[0]}`;
 }
 
-// Отображение даты и времени
 function formatDateTime(task) {
     const date = formatDate(task.date);
     const time = task.time || "";
-
     if (date && time) return `📅 ${date} ${time}`;
     if (date) return `📅 ${date}`;
     if (time) return `🕒 ${time}`;
-
     return "";
 }
 
-// Создание HTML-элемента с текстом
 function createTextElement(tag, className, text) {
     const element = document.createElement(tag);
     element.className = className;
@@ -586,14 +634,10 @@ function createTextElement(tag, className, text) {
     return element;
 }
 
-// Создание карточки задачи
 function createTaskCard(task) {
     const card = document.createElement("article");
     card.className = "task";
-
-    if (task.done) {
-        card.classList.add("completed");
-    }
+    if (task.done) card.classList.add("completed");
 
     const top = document.createElement("div");
     top.className = "task-top";
@@ -603,47 +647,32 @@ function createTaskCard(task) {
     checkbox.className = "done-checkbox";
     checkbox.checked = Boolean(task.done);
     checkbox.setAttribute("aria-label", "Выполнено");
-
-    checkbox.addEventListener("change", () => {
+    checkbox.addEventListener("change", async () => {
+        const previous = task.done;
         task.done = checkbox.checked;
-        saveTasks();
-        renderTasks();
+        try {
+            await api("update", { id: task.id, is_done: task.done });
+            renderTasks();
+        } catch (error) {
+            task.done = previous;
+            checkbox.checked = previous;
+            alert("Не удалось обновить задачу: " + error.message);
+        }
     });
 
     const main = document.createElement("div");
     main.className = "task-main";
-
-    const title = createTextElement(
-        "div",
-        "task-title",
-        task.title
-    );
-
-    main.appendChild(title);
+    main.appendChild(createTextElement("div", "task-title", task.title));
 
     const dateTime = formatDateTime(task);
+    if (dateTime) main.appendChild(createTextElement("div", "task-date", dateTime));
 
-    if (dateTime) {
-        main.appendChild(
-            createTextElement("div", "task-date", dateTime)
-        );
+    if (task.reminder && task.reminder !== "none" && reminderLabels[task.reminder]) {
+        main.appendChild(createTextElement(
+            "div", "task-reminder", `🔔 Напомнить ${reminderLabels[task.reminder]}`
+        ));
     }
-
-    if (task.reminder && reminderLabels[task.reminder]) {
-        main.appendChild(
-            createTextElement(
-                "div",
-                "task-reminder",
-                `🔔 Напомнить ${reminderLabels[task.reminder]}`
-            )
-        );
-    }
-
-    if (task.notes) {
-        main.appendChild(
-            createTextElement("div", "task-notes", task.notes)
-        );
-    }
+    if (task.notes) main.appendChild(createTextElement("div", "task-notes", task.notes));
 
     top.append(checkbox, main);
     card.appendChild(top);
@@ -651,40 +680,23 @@ function createTaskCard(task) {
     const actions = document.createElement("div");
     actions.className = "task-actions";
 
-    const editButton = createTextElement(
-        "button",
-        "action-button",
-        "✏️ Редактировать"
-    );
-
+    const editButton = createTextElement("button", "action-button", "✏️ Редактировать");
     editButton.type = "button";
-    editButton.addEventListener("click", () => {
-        openEditModal(task.id);
-    });
+    editButton.addEventListener("click", () => openEditModal(task.id));
 
-    const deleteButton = createTextElement(
-        "button",
-        "action-button delete-button",
-        "🗑 Удалить"
-    );
-
+    const deleteButton = createTextElement("button", "action-button delete-button", "🗑 Удалить");
     deleteButton.type = "button";
-    deleteButton.addEventListener("click", () => {
-        deleteTask(task.id);
-    });
+    deleteButton.addEventListener("click", () => deleteTask(task.id));
 
     actions.append(editButton, deleteButton);
     card.appendChild(actions);
-
     return card;
 }
 
-// Отображение всех задач
 function renderTasks() {
     columns.forEach(column => {
         const list = document.getElementById(`list-${column}`);
         const count = document.getElementById(`count-${column}`);
-
         list.replaceChildren();
 
         const columnTasks = tasks
@@ -692,66 +704,45 @@ function renderTasks() {
             .sort((a, b) => Number(a.done) - Number(b.done));
 
         count.textContent = columnTasks.length;
-
         if (columnTasks.length === 0) {
-            list.appendChild(
-                createTextElement("div", "empty", "Пока нет задач")
-            );
+            list.appendChild(createTextElement("div", "empty", "Пока нет задач"));
             return;
         }
-
-        columnTasks.forEach(task => {
-            list.appendChild(createTaskCard(task));
-        });
+        columnTasks.forEach(task => list.appendChild(createTaskCard(task)));
     });
 }
 
-// Открытие окна добавления
 function openAddModal() {
+    if (!isReady) return alert("Подожди, пока загрузятся задачи.");
     editingTaskId = null;
-
     taskForm.reset();
-
     taskColumn.value = "today";
     reminderEnabled.checked = false;
     reminderSelect.value = "5m";
     reminderSelect.disabled = true;
-
     modalTitle.textContent = "Добавить задачу";
-
     modalOverlay.classList.add("open");
     taskTitle.focus();
 }
 
-// Открытие окна редактирования
 function openEditModal(id) {
     const task = tasks.find(item => item.id === id);
-
     if (!task) return;
 
     editingTaskId = id;
-
     taskColumn.value = task.column;
     taskTitle.value = task.title;
     taskDate.value = task.date || "";
     taskTime.value = task.time || "";
     taskNotes.value = task.notes || "";
-
-    reminderEnabled.checked =
-        task.reminder !== "none" && Boolean(task.reminder);
-
+    reminderEnabled.checked = task.reminder !== "none" && Boolean(task.reminder);
     reminderSelect.disabled = !reminderEnabled.checked;
-
-    reminderSelect.value =
-        reminderLabels[task.reminder] ? task.reminder : "5m";
-
+    reminderSelect.value = reminderLabels[task.reminder] ? task.reminder : "5m";
     modalTitle.textContent = "Редактировать задачу";
-
     modalOverlay.classList.add("open");
     taskTitle.focus();
 }
 
-// Закрытие окна
 function closeModal() {
     modalOverlay.classList.remove("open");
     editingTaskId = null;
@@ -759,22 +750,19 @@ function closeModal() {
     reminderSelect.disabled = true;
 }
 
-// Удаление задачи
-function deleteTask(id) {
-    const confirmed = confirm("Удалить эту задачу?");
-
-    if (!confirmed) return;
-
-    tasks = tasks.filter(task => task.id !== id);
-
-    saveTasks();
-    renderTasks();
+async function deleteTask(id) {
+    if (!confirm("Удалить эту задачу?")) return;
+    try {
+        await api("delete", { id });
+        tasks = tasks.filter(task => task.id !== id);
+        renderTasks();
+    } catch (error) {
+        alert("Не удалось удалить задачу: " + error.message);
+    }
 }
 
-// Сохранение формы
-taskForm.addEventListener("submit", event => {
+taskForm.addEventListener("submit", async event => {
     event.preventDefault();
-
     const title = taskTitle.value.trim();
 
     if (!title) {
@@ -783,10 +771,7 @@ taskForm.addEventListener("submit", event => {
         return;
     }
 
-    const reminder = reminderEnabled.checked
-        ? reminderSelect.value
-        : "none";
-
+    const reminder = reminderEnabled.checked ? reminderSelect.value : "none";
     if (reminder !== "none" && (!taskDate.value || !taskTime.value)) {
         alert("Для напоминания укажи дату и время задачи.");
         return;
@@ -794,63 +779,52 @@ taskForm.addEventListener("submit", event => {
 
     const taskData = {
         column: taskColumn.value,
-        title: title,
+        title,
         date: taskDate.value,
         time: taskTime.value,
-        reminder: reminder,
-        notes: taskNotes.value.trim()
+        reminder,
+        notes: taskNotes.value.trim(),
+        done: false
     };
 
-    if (editingTaskId) {
-        const task = tasks.find(item => item.id === editingTaskId);
-
-        if (task) {
-            Object.assign(task, taskData);
+    try {
+        if (editingTaskId) {
+            const existing = tasks.find(item => item.id === editingTaskId);
+            if (!existing) return;
+            const updated = await saveTaskToCloud({ ...existing, ...taskData }, false);
+            tasks = tasks.map(item => item.id === editingTaskId ? updated : item);
+        } else {
+            const created = await saveTaskToCloud(taskData, true);
+            tasks.push(created);
         }
-    } else {
-        tasks.push({
-            id: createId(),
-            ...taskData,
-            done: false,
-            createdAt: Date.now()
-        });
+        renderTasks();
+        closeModal();
+    } catch (error) {
+        alert("Не удалось сохранить задачу: " + error.message);
     }
-
-    saveTasks();
-    renderTasks();
-    closeModal();
 });
 
-// Управление напоминанием
 reminderEnabled.addEventListener("change", () => {
     reminderSelect.disabled = !reminderEnabled.checked;
 });
 
-// Кнопки интерфейса
-document.getElementById("addTaskButton")
-    .addEventListener("click", openAddModal);
+document.getElementById("addTaskButton").addEventListener("click", openAddModal);
+document.getElementById("cancelButton").addEventListener("click", closeModal);
 
-document.getElementById("cancelButton")
-    .addEventListener("click", closeModal);
-
-// Закрытие по нажатию на фон
 modalOverlay.addEventListener("click", event => {
-    if (event.target === modalOverlay) {
-        closeModal();
-    }
+    if (event.target === modalOverlay) closeModal();
 });
 
-// Закрытие по Escape
 document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && modalOverlay.classList.contains("open")) {
-        closeModal();
-    }
+    if (event.key === "Escape" && modalOverlay.classList.contains("open")) closeModal();
 });
 
-// Запуск приложения
-loadTasks();
+if (window.Telegram?.WebApp) {
+    window.Telegram.WebApp.ready();
+    window.Telegram.WebApp.expand();
+}
 renderTasks();
-
+loadTasks();
 </script>
 
 </body>
